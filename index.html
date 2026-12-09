@@ -19,7 +19,11 @@
   button.stop { background:var(--bad); }
   details summary { cursor:pointer; font-weight:600; }
   .videowrap { position:relative; border-radius:12px; overflow:hidden; background:#000; aspect-ratio:4/3; }
-  video { width:100%; height:100%; object-fit:cover; display:block; }
+  video { width:100%; height:100%; object-fit:cover; display:block; transform-origin:center; }
+  .zoom { display:flex; align-items:center; gap:10px; margin-top:12px; }
+  .zoom input[type=range] { flex:1; padding:0; border:0; background:none; accent-color:var(--accent); height:32px; }
+  .zoom .zv { min-width:4ch; text-align:right; font-variant-numeric:tabular-nums; font-weight:600; }
+  .zoom .zl { font-size:20px; }
   .flash { position:absolute; inset:0; border:6px solid var(--ok); opacity:0; transition:opacity .4s; pointer-events:none; }
   .flash.on { opacity:1; transition:none; }
   .row { display:flex; gap:12px; align-items:center; justify-content:center; }
@@ -64,6 +68,12 @@
     <video id="video" playsinline muted></video>
     <div class="flash" id="flash"></div>
   </div>
+  <div class="zoom">
+    <span class="zl" aria-hidden="true">🔍</span>
+    <input id="zoom" type="range" min="1" max="5" step="0.1" value="1" aria-label="Camera zoom">
+    <span class="zv" id="zoomVal">1.0×</span>
+  </div>
+  <div class="hint" id="zoomHint"></div>
   <button class="stop" id="stop">Stop (removes the code from Discord)</button>
 </div>
 
@@ -222,6 +232,7 @@ $('start').onclick = async () => {
   } catch (e) { setStatus('Camera error: ' + e.message, 'bad'); return; }
   video.srcObject = stream;
   await video.play();
+  setupZoom();
   running = true; lastRaw = null; firstSeen = true; cur = null;
   $('start').hidden = true; $('scanArea').hidden = false; $('settings').open = false;
   setStatus('Scanning… point at the QR code');
@@ -244,13 +255,50 @@ $('stop').onclick = () => {
   setStatus('Stopped');
 };
 
+// ---------- zoom ----------
+// Uses the camera's real (optical/sensor) zoom where the phone allows it, otherwise a digital zoom.
+let zoomLevel = 1, hwZoom = false;
+function setupZoom() {
+  const track = stream.getVideoTracks()[0];
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  hwZoom = !!(caps.zoom && caps.zoom.max > caps.zoom.min);
+  const slider = $('zoom');
+  if (hwZoom) {
+    slider.min = caps.zoom.min; slider.max = Math.min(caps.zoom.max, 10); slider.step = caps.zoom.step || 0.1;
+    $('zoomHint').textContent = 'Using the camera’s built-in zoom.';
+  } else {
+    slider.min = 1; slider.max = 5; slider.step = 0.1;
+    $('zoomHint').textContent = 'Digital zoom (this phone doesn’t let web pages use the camera zoom).';
+  }
+  const saved = Number(store.get('zoom', '1'));
+  slider.value = Math.min(Math.max(saved, Number(slider.min)), Number(slider.max));
+  applyZoom();
+}
+async function applyZoom() {
+  zoomLevel = Number($('zoom').value);
+  $('zoomVal').textContent = zoomLevel.toFixed(1) + '×';
+  store.set('zoom', String(zoomLevel));
+  if (hwZoom) {
+    video.style.transform = '';
+    try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: zoomLevel }] }); }
+    catch (e) { log('Zoom failed, switching to digital zoom: ' + e.message); hwZoom = false; applyZoom(); }
+  } else {
+    video.style.transform = `scale(${zoomLevel})`;
+  }
+}
+$('zoom').addEventListener('input', applyZoom);
+
 function scanLoop() {
   if (!running) return;
   if (video.readyState >= 2 && document.visibilityState === 'visible' && video.videoWidth) {
-    const scale = Math.min(1, 800 / video.videoWidth);
-    const w = Math.floor(video.videoWidth * scale), h = Math.floor(video.videoHeight * scale);
+    // With digital zoom, only the zoomed-in centre of the picture is decoded (matches what you see).
+    const dz = hwZoom ? 1 : zoomLevel;
+    const sw = video.videoWidth / dz, sh = video.videoHeight / dz;
+    const sx = (video.videoWidth - sw) / 2, sy = (video.videoHeight - sh) / 2;
+    const scale = Math.min(1, 800 / sw);
+    const w = Math.floor(sw * scale), h = Math.floor(sh * scale);
     canvas.width = w; canvas.height = h;
-    ctx.drawImage(video, 0, 0, w, h);
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
     const code = jsQR(ctx.getImageData(0, 0, w, h).data, w, h, { inversionAttempts: 'attemptBoth' });
     if (code && code.data) handleQr(code.data);
   }
